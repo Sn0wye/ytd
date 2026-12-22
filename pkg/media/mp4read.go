@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/bits"
 	"slices"
 )
 
@@ -70,14 +71,29 @@ type trex struct {
 	dur, size, flags uint32
 }
 
-// openMP4 reads a fragmented MP4 as produced by YouTube (ftyp, moov with an
-// empty sample table, sidx, then moof/mdat pairs).
+// mp4Track is a track being read, with the state its fragments need.
+type mp4Track struct {
+	*Track
+	defaults trex
+	nextDTS  int64
+	shift    int64 // added to tfdt times after the timeline restarted
+}
+
+// openMP4 returns the first track of an MP4, all that YouTube's streams have.
 func openMP4(r io.ReaderAt, size int64) (*Track, error) {
-	t := &Track{Src: r}
-	var defaults trex
-	var trackID uint32
-	haveMoov := false
-	nextDTS := int64(0)
+	list, err := openMP4Tracks(r, size)
+	if err != nil {
+		return nil, err
+	}
+	return list[0], nil
+}
+
+// openMP4Tracks reads the audio and video tracks of an MP4: fragmented (moov
+// with empty sample tables, then moof/mdat pairs, as in DASH and HLS) or
+// progressive (sample tables in moov).
+func openMP4Tracks(r io.ReaderAt, size int64) ([]*Track, error) {
+	var order []*mp4Track
+	byID := make(map[uint32]*mp4Track)
 
 	for pos := int64(0); pos < size; {
 		var hdr [16]byte
@@ -98,12 +114,12 @@ func openMP4(r io.ReaderAt, size int64) (*Track, error) {
 			}
 			bsize = int64(be.Uint64(hdr[8:]))
 		}
-		if bsize < 8 || pos+bsize > size {
+		if bsize < 8 || bsize > size-pos {
 			return nil, fmt.Errorf("mp4: bad box %q at %d", typ, pos)
 		}
 
-		switch typ {
-		case "moov", "moof":
+		// A segmented stream may repeat its moov; the first one counts.
+		if typ == "moof" || (typ == "moov" && len(order) == 0) {
 			buf := make([]byte, bsize)
 			if _, err := r.ReadAt(buf, pos); err != nil {
 				return nil, err
@@ -113,15 +129,14 @@ func openMP4(r io.ReaderAt, size int64) (*Track, error) {
 				return nil, err
 			}
 			if typ == "moov" {
-				if trackID, defaults, err = parseMoov(t, list[0].data); err != nil {
+				if order, err = parseMoov(r, list[0].data, byID); err != nil {
 					return nil, err
 				}
-				haveMoov = true
 			} else {
-				if !haveMoov {
+				if len(order) == 0 {
 					return nil, errors.New("mp4: moof before moov")
 				}
-				if nextDTS, err = parseMoof(t, list[0].data, pos, trackID, defaults, nextDTS); err != nil {
+				if err := parseMoof(byID, list[0].data, pos); err != nil {
 					return nil, err
 				}
 			}
@@ -129,18 +144,30 @@ func openMP4(r io.ReaderAt, size int64) (*Track, error) {
 		pos += bsize
 	}
 
-	if !haveMoov {
+	if len(order) == 0 {
 		return nil, errors.New("mp4: no moov box")
 	}
-	if len(t.Samples) == 0 {
-		return nil, errors.New("mp4: no samples (only fragmented MP4 is supported)")
-	}
-	if t.Codec == "av1" {
-		if err := stripTemporalDelimiters(t); err != nil {
-			return nil, err
+	var out []*Track
+	for _, t := range order {
+		if len(t.Samples) == 0 {
+			continue
 		}
+		for _, s := range t.Samples {
+			if s.Offset < 0 || s.Offset > size-int64(s.Size) {
+				return nil, errors.New("mp4: sample outside the file")
+			}
+		}
+		if t.Codec == "av1" {
+			if err := stripTemporalDelimiters(t.Track); err != nil {
+				return nil, err
+			}
+		}
+		out = append(out, t.Track)
 	}
-	return t, nil
+	if len(out) == 0 {
+		return nil, errors.New("mp4: no samples")
+	}
+	return out, nil
 }
 
 // stripTemporalDelimiters drops the leading temporal delimiter OBU that
@@ -164,19 +191,54 @@ func stripTemporalDelimiters(t *Track) error {
 	return nil
 }
 
-func parseMoov(t *Track, moov []byte) (uint32, trex, error) {
-	var d trex
-	if x, ok := child(moov, "mvex", "trex"); ok && len(x.data) >= 24 {
-		d = trex{dur: be.Uint32(x.data[12:]), size: be.Uint32(x.data[16:]), flags: be.Uint32(x.data[20:])}
-	}
+// errOtherTrack marks tracks that are neither audio nor video (subtitles,
+// timed metadata), which are left out.
+var errOtherTrack = errors.New("mp4: not an audio or video track")
 
-	trak, ok := child(moov, "trak")
-	if !ok {
-		return 0, d, errors.New("mp4: no trak")
+func parseMoov(r io.ReaderAt, moov []byte, byID map[uint32]*mp4Track) ([]*mp4Track, error) {
+	list, err := boxes(moov)
+	if err != nil {
+		return nil, err
 	}
+	defaults := make(map[uint32]trex)
+	if mvex, ok := child(moov, "mvex"); ok {
+		subs, err := boxes(mvex.data)
+		if err != nil {
+			return nil, err
+		}
+		for _, x := range subs {
+			if x.typ == "trex" && len(x.data) >= 24 {
+				defaults[be.Uint32(x.data[4:])] = trex{dur: be.Uint32(x.data[12:]), size: be.Uint32(x.data[16:]), flags: be.Uint32(x.data[20:])}
+			}
+		}
+	}
+	var order []*mp4Track
+	for _, x := range list {
+		if x.typ != "trak" {
+			continue
+		}
+		t := &mp4Track{Track: &Track{Src: r}}
+		id, err := parseTrak(t.Track, x)
+		if errors.Is(err, errOtherTrack) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		t.defaults = defaults[id]
+		byID[id] = t
+		order = append(order, t)
+	}
+	if len(order) == 0 {
+		return nil, errors.New("mp4: no audio or video track")
+	}
+	return order, nil
+}
+
+func parseTrak(t *Track, trak box) (uint32, error) {
 	tkhd, ok := child(trak.data, "tkhd")
 	if !ok || len(tkhd.data) < 24 {
-		return 0, d, errors.New("mp4: no tkhd")
+		return 0, errors.New("mp4: no tkhd")
 	}
 	var trackID uint32
 	if tkhd.data[0] == 1 {
@@ -187,7 +249,7 @@ func parseMoov(t *Track, moov []byte) (uint32, trex, error) {
 
 	mdhd, ok := child(trak.data, "mdia", "mdhd")
 	if !ok || len(mdhd.data) < 24 {
-		return 0, d, errors.New("mp4: no mdhd")
+		return 0, errors.New("mp4: no mdhd")
 	}
 	if mdhd.data[0] == 1 {
 		t.Timescale = be.Uint32(mdhd.data[20:])
@@ -195,12 +257,12 @@ func parseMoov(t *Track, moov []byte) (uint32, trex, error) {
 		t.Timescale = be.Uint32(mdhd.data[12:])
 	}
 	if t.Timescale == 0 {
-		return 0, d, errors.New("mp4: zero timescale")
+		return 0, errors.New("mp4: zero timescale")
 	}
 
 	hdlr, ok := child(trak.data, "mdia", "hdlr")
 	if !ok || len(hdlr.data) < 12 {
-		return 0, d, errors.New("mp4: no hdlr")
+		return 0, errors.New("mp4: no hdlr")
 	}
 	switch string(hdlr.data[8:12]) {
 	case "vide":
@@ -208,7 +270,7 @@ func parseMoov(t *Track, moov []byte) (uint32, trex, error) {
 	case "soun":
 		t.Kind = Audio
 	default:
-		return 0, d, fmt.Errorf("mp4: unsupported track type %q", hdlr.data[8:12])
+		return 0, errOtherTrack
 	}
 
 	if elst, ok := child(trak.data, "edts", "elst"); ok && len(elst.data) >= 8 {
@@ -233,17 +295,18 @@ func parseMoov(t *Track, moov []byte) (uint32, trex, error) {
 
 	stsd, ok := child(trak.data, "mdia", "minf", "stbl", "stsd")
 	if !ok || len(stsd.data) < 8 {
-		return 0, d, errors.New("mp4: no stsd")
+		return 0, errors.New("mp4: no stsd")
 	}
 	t.stsd = stsd.raw
 	entries, err := boxes(stsd.data[8:])
 	if err != nil || len(entries) == 0 {
-		return 0, d, errors.New("mp4: empty stsd")
+		return 0, errors.New("mp4: empty stsd")
 	}
 	if err := parseSampleEntry(t, entries[0]); err != nil {
-		return 0, d, err
+		return 0, err
 	}
-	return trackID, d, nil
+	stbl, _ := child(trak.data, "mdia", "minf", "stbl")
+	return trackID, parseSampleTable(t, stbl.data)
 }
 
 // parseSampleEntry reads the codec, dimensions/audio format and the codec
@@ -284,6 +347,17 @@ func parseSampleEntry(t *Track, e box) error {
 		if c, ok := child(children, "av1C"); ok {
 			t.CodecPrivate = c.data
 		}
+	case "hvc1", "hev1":
+		t.Codec = "hevc"
+		if c, ok := child(children, "hvcC"); ok {
+			t.CodecPrivate = c.data
+		}
+	case "ac-3":
+		t.Codec = "ac3" // self-describing frames, no configuration to keep
+		return nil
+	case "ec-3":
+		t.Codec = "eac3"
+		return nil
 	case "mp4a":
 		t.Codec = "aac"
 		if c, ok := child(children, "esds"); ok {
@@ -354,34 +428,34 @@ func audioSpecificConfig(esds []byte) []byte {
 
 const sampleNonSync = 0x10000
 
-func parseMoof(t *Track, moof []byte, moofPos int64, trackID uint32, d trex, nextDTS int64) (int64, error) {
+func parseMoof(tracks map[uint32]*mp4Track, moof []byte, moofPos int64) error {
 	list, err := boxes(moof)
 	if err != nil {
-		return 0, err
+		return err
 	}
+	dataEnd := moofPos // where the previous traf's data ended
 	for _, traf := range list {
 		if traf.typ != "traf" {
 			continue
 		}
 		parts, err := boxes(traf.data)
 		if err != nil {
-			return 0, err
+			return err
 		}
 
-		base := moofPos
-		dur, size, flags := d.dur, d.size, d.flags
-		dataPos := int64(-1)
-		skip := false
+		var t *mp4Track
+		var d trex
+		base, dataPos := dataEnd, int64(-1)
 		for _, p := range parts {
 			b := p.data
 			switch p.typ {
 			case "tfhd":
 				if len(b) < 8 {
-					return 0, errors.New("mp4: short tfhd")
+					return errors.New("mp4: short tfhd")
 				}
 				fl := be.Uint32(b) & 0xffffff
-				if be.Uint32(b[4:]) != trackID {
-					skip = true
+				if t = tracks[be.Uint32(b[4:])]; t != nil {
+					d = t.defaults
 				}
 				b = b[8:]
 				read := func() uint32 {
@@ -392,6 +466,9 @@ func parseMoof(t *Track, moof []byte, moofPos int64, trackID uint32, d trex, nex
 					b = b[4:]
 					return v
 				}
+				if fl&0x20000 != 0 { // default-base-is-moof
+					base = moofPos
+				}
 				if fl&0x1 != 0 {
 					base = int64(read())<<32 | int64(read())
 				}
@@ -399,34 +476,45 @@ func parseMoof(t *Track, moof []byte, moofPos int64, trackID uint32, d trex, nex
 					read()
 				}
 				if fl&0x8 != 0 {
-					dur = read()
+					d.dur = read()
 				}
 				if fl&0x10 != 0 {
-					size = read()
+					d.size = read()
 				}
 				if fl&0x20 != 0 {
-					flags = read()
+					d.flags = read()
 				}
 			case "tfdt":
 				if len(b) < 8 {
-					return 0, errors.New("mp4: short tfdt")
+					return errors.New("mp4: short tfdt")
 				}
-				if b[0] == 1 && len(b) >= 12 {
-					nextDTS = int64(be.Uint64(b[4:]))
-				} else {
-					nextDTS = int64(be.Uint32(b[4:]))
-				}
-			case "trun":
-				if skip {
+				if t == nil {
 					continue
 				}
-				if dataPos, nextDTS, err = parseTrun(t, b, base, dataPos, nextDTS, dur, size, flags); err != nil {
-					return 0, err
+				var dts int64
+				if b[0] == 1 && len(b) >= 12 {
+					dts = int64(be.Uint64(b[4:]))
+				} else {
+					dts = int64(be.Uint32(b[4:]))
 				}
+				// A stream spliced from several timelines starts over at each
+				// one: carry on from where the last one ended.
+				if len(t.Samples) > 0 && dts+t.shift < t.nextDTS-int64(t.Timescale) {
+					t.shift = t.nextDTS - dts
+				}
+				t.nextDTS = dts + t.shift
+			case "trun":
+				if t == nil {
+					continue
+				}
+				if dataPos, t.nextDTS, err = parseTrun(t.Track, b, base, dataPos, t.nextDTS, d.dur, d.size, d.flags); err != nil {
+					return err
+				}
+				dataEnd = dataPos
 			}
 		}
 	}
-	return nextDTS, nil
+	return nil
 }
 
 func parseTrun(t *Track, b []byte, base, dataPos, dts int64, dDur, dSize, dFlags uint32) (int64, int64, error) {
@@ -463,6 +551,10 @@ func parseTrun(t *Track, b []byte, base, dataPos, dts int64, dDur, dSize, dFlags
 		firstFlags = v
 	}
 
+	perSample := 4 * bits.OnesCount32(fl&0xf00)
+	if perSample > 0 && int(count) > len(b)/perSample || count > 1<<24 {
+		return 0, 0, errors.New("mp4: truncated trun")
+	}
 	t.Samples = slices.Grow(t.Samples, int(count))
 	for i := uint32(0); i < count; i++ {
 		s := Sample{Offset: dataPos, DTS: dts, Dur: dDur, Size: dSize}

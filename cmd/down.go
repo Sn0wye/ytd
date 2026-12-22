@@ -39,13 +39,17 @@ var (
 // subcommand.
 var rootCmd = &cobra.Command{
 	Use:   "ytd <url>",
-	Short: "YTD - A youtube video/audio downloader",
-	Long: `YTD downloads YouTube videos and audio, letting you pick the video and
-audio quality. ytd downloads both streams in parallel and merges them into a
-single file in the chosen format (mp4 by default). Streams are copied as-is,
-never re-encoded, and no external program is needed.
+	Short: "YTD - A video/audio downloader for YouTube and the rest of the web",
+	Long: `YTD downloads videos and audio from YouTube and from most pages that have a
+player, letting you pick the quality. ytd downloads the streams in parallel
+and merges them into a single file in the chosen format (mp4 by default).
+Streams are copied as-is, never re-encoded, and no external program is needed.
 
-Only mp3 output and --h264 need ffmpeg, because they re-encode.
+Only mp3 output, --h264 and a few uncommon streams of other sites need ffmpeg.
+
+Besides YouTube, the URL can be a web page, a media file, an HLS (.m3u8) or
+DASH (.mpd) manifest, or a podcast feed. Media files are saved as they are
+unless --format says otherwise.
 
 A playlist URL (or --playlist with a watch URL that has list=) downloads
 every video of the playlist with the best quality for the chosen format,
@@ -58,6 +62,8 @@ the ones to leave out.`,
   ytd <url> --format webm
   ytd <url> --audio-only            # m4a
   ytd <url> --format opus
+  ytd https://example.com/some-page-with-a-video
+  ytd https://example.com/podcast.rss --items 1-5
   ytd "https://www.youtube.com/playlist?list=PL..." --format mp3
   ytd "https://www.youtube.com/watch?v=ID&list=PL..." --playlist --items 1-10`,
 	Args: cobra.MaximumNArgs(1),
@@ -112,8 +118,8 @@ func init() {
 	f.IntVarP(&connections, "connections", "c", 8, "parallel connections per download")
 	f.StringVarP(&tmpDir, "tmp-dir", "t", os.TempDir(), "directory for temporary files")
 	f.BoolVar(&playlist, "playlist", false, "download the whole playlist of a watch URL that has list=")
-	f.BoolVar(&noPlaylistDir, "no-playlist-dir", false, "save playlist videos directly in --output-dir instead of a sub-folder")
-	f.StringVar(&items, "items", "", "playlist positions to download, e.g. 1-10,15 (default: all)")
+	f.BoolVar(&noPlaylistDir, "no-playlist-dir", false, "save the videos of a playlist or page directly in --output-dir instead of a sub-folder")
+	f.StringVar(&items, "items", "", "positions to download from a playlist, feed or page, e.g. 1-10,15 (default: all)")
 	downCmd.Flags().AddFlagSet(f)
 	rootCmd.AddCommand(downCmd)
 }
@@ -134,6 +140,9 @@ func download(url string) error {
 		}
 		return downloadPlaylist(listID, container)
 	}
+	if _, err := youtube.ExtractVideoID(url); err != nil && isOtherSite(url) {
+		return downloadGeneric(url)
+	}
 	if items != "" || noPlaylistDir {
 		return errors.New("--items and --no-playlist-dir only apply to playlists (add --playlist to download the list of a watch URL)")
 	}
@@ -146,7 +155,10 @@ func download(url string) error {
 	if err != nil {
 		return err
 	}
-	return downloadVideo(id, container)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	out.Intro(version)
+	return downloadVideo(ctx, id, container)
 }
 
 // resolveContainer resolves the output format from the flags. An audio
@@ -160,13 +172,9 @@ func resolveContainer() (string, error) {
 	return c, nil
 }
 
-func downloadVideo(id, container string) error {
+func downloadVideo(ctx context.Context, id, container string) error {
 	start := time.Now()
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-
 	client := youtube.NewClient(connections)
-	out.Intro(version)
 	stopTask := out.Task("Fetching video info", "Video found")
 	video, err := client.GetVideo(ctx, id)
 	stopTask(err)
@@ -198,12 +206,16 @@ func downloadVideo(id, container string) error {
 		return err
 	}
 
+	saved(output, start)
+	return nil
+}
+
+func saved(output string, start time.Time) {
 	var size int64
 	if st, err := os.Stat(output); err == nil {
 		size = st.Size()
 	}
 	out.Saved(output, size, time.Since(start))
-	return nil
 }
 
 func options(container, dir string) downloader.Options {

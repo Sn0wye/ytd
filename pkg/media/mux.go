@@ -7,7 +7,7 @@ import (
 
 // Mux opens the source files (path + source extension pairs), and writes
 // them as one file in container format at out.
-func Mux(out, container string, sources []Source, meta Meta) (err error) {
+func Mux(out, container string, sources []Source, meta Meta) error {
 	var tracks []*Track
 	for _, src := range sources {
 		f, err := os.Open(src.Path)
@@ -26,6 +26,11 @@ func Mux(out, container string, sources []Source, meta Meta) (err error) {
 		tracks = append(tracks, t)
 	}
 
+	return MuxTracks(out, container, tracks, meta)
+}
+
+// MuxTracks writes tracks as one file in container format at out.
+func MuxTracks(out, container string, tracks []*Track, meta Meta) (err error) {
 	o, err := os.Create(out)
 	if err != nil {
 		return err

@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"slices"
 	"strconv"
@@ -38,7 +39,7 @@ type Job struct {
 	VideoPath    string // empty for audio-only jobs
 	VideoCodec   string
 	VideoBitrate float64 // kbit/s of the source, used when re-encoding to H.264
-	AudioPath    string
+	AudioPath    string  // may be VideoPath, or empty for silent video
 	AudioCodec   string
 	Container    string
 	ForceH264    bool // re-encode non-H.264 video for maximum player compatibility
@@ -62,8 +63,8 @@ var H264Encoder = func() string {
 
 // Args returns the ffmpeg arguments for the job.
 func Args(j Job) ([]string, error) {
-	if j.AudioPath == "" {
-		return nil, errors.New("an audio stream is required")
+	if j.AudioPath == "" && j.VideoPath == "" {
+		return nil, errors.New("there is no audio or video to convert")
 	}
 	audioOnly := j.VideoPath == ""
 	if audioOnly && !IsAudioContainer(j.Container) {
@@ -78,14 +79,21 @@ func Args(j Job) ([]string, error) {
 	if audioOnly {
 		args = append(args, "-i", j.AudioPath, "-map", "0:a:0", "-vn")
 	} else {
-		args = append(args, "-i", j.VideoPath, "-i", j.AudioPath, "-map", "0:v:0", "-map", "1:a:0")
+		args = append(args, "-i", j.VideoPath)
+		if j.AudioPath != "" {
+			args = append(args, "-i", j.AudioPath, "-map", "0:v:0", "-map", "1:a:0")
+		} else {
+			args = append(args, "-map", "0:v:0")
+		}
 		v, err := videoArgs(j)
 		if err != nil {
 			return nil, err
 		}
 		args = append(args, v...)
 	}
-	args = append(args, audioArgs(j)...)
+	if j.AudioPath != "" {
+		args = append(args, audioArgs(j)...)
+	}
 
 	// Drop source metadata (e.g. "ISO Media file produced by Google") and set our own.
 	args = append(args, "-map_metadata", "-1")
@@ -176,6 +184,33 @@ func CheckInstalled() error {
 		return errors.New("ffmpeg not found in PATH (install it with `brew install ffmpeg`)")
 	}
 	return nil
+}
+
+// Probe returns the normalized codec names of the first video and audio
+// streams of a file, empty for the ones it does not have.
+func Probe(ctx context.Context, path string) (video, audio string, err error) {
+	bin := "ffprobe"
+	if dir := filepath.Dir(Binary); dir != "." {
+		bin = filepath.Join(dir, bin)
+	}
+	out, err := exec.CommandContext(ctx, bin, "-v", "error", "-show_entries",
+		"stream=codec_type,codec_name:stream_disposition=attached_pic", "-of", "compact=p=0:nk=1", path).Output()
+	if err != nil {
+		return "", "", errors.New("the downloaded data is not a video or audio that ffmpeg can read")
+	}
+	for _, l := range strings.Split(string(out), "\n") {
+		f := strings.Split(strings.TrimSpace(l), "|")
+		if len(f) < 3 {
+			continue
+		}
+		switch codec := f[0]; {
+		case f[1] == "video" && video == "" && f[2] != "1": // not a cover image
+			video = codec
+		case f[1] == "audio" && audio == "":
+			audio = codec
+		}
+	}
+	return video, audio, nil
 }
 
 // Run executes the job, reporting progress to j.Progress. ffmpeg's errors

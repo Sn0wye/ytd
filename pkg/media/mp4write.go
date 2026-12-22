@@ -74,7 +74,16 @@ func (w *boxWriter) fullBox(typ string, version uint8, flags uint32, body func()
 
 var unityMatrix = []uint32{0x10000, 0, 0, 0, 0x10000, 0, 0, 0, 0x40000000}
 
-const movieTimescale = 1000
+// movieTimescale is the unit of edit lists: milliseconds, or the finer clock
+// of MPEG-TS if a track starts late, so audio and video stay in exact sync.
+func movieTimescale(tracks []*Track) int64 {
+	for _, t := range tracks {
+		if t.Start > 0 {
+			return tsClock
+		}
+	}
+	return 1000
+}
 
 // WriteMP4 writes a progressive MP4 (moov before mdat, "faststart") holding
 // the given tracks, copying the coded samples unchanged. m4a selects the
@@ -170,6 +179,8 @@ func buildFtyp(tracks []*Track, m4a bool) []byte {
 				w.WriteString("avc1")
 			case "av1":
 				w.WriteString("av01")
+			case "hevc":
+				w.WriteString("hvc1")
 			}
 		}
 	})
@@ -178,14 +189,21 @@ func buildFtyp(tracks []*Track, m4a bool) []byte {
 
 // presentation returns the track's duration in movie timescale units,
 // excluding the edit-list start offset.
-func presentation(t *Track) uint64 {
-	return uint64(scale(t.presentationEnd(), movieTimescale, int64(t.Timescale)))
+func presentation(t *Track, movie int64) uint64 {
+	return uint64(scale(t.presentationEnd(), movie, int64(t.Timescale)))
+}
+
+// startDelay returns how long after the movie starts the track does, in
+// movie timescale units.
+func startDelay(t *Track, movie int64) uint64 {
+	return uint64(scale(t.Start, movie, int64(t.Timescale)))
 }
 
 func buildMoov(tracks []*Track, runs []run, offsets []int64, co64 bool, meta Meta) []byte {
+	movie := movieTimescale(tracks)
 	var movieDur uint64
 	for _, t := range tracks {
-		movieDur = max(movieDur, presentation(t))
+		movieDur = max(movieDur, startDelay(t, movie)+presentation(t, movie))
 	}
 
 	var w boxWriter
@@ -193,7 +211,7 @@ func buildMoov(tracks []*Track, runs []run, offsets []int64, co64 bool, meta Met
 		w.fullBox("mvhd", 1, 0, func() {
 			w.u64(0) // creation
 			w.u64(0) // modification
-			w.u32(movieTimescale)
+			w.u32(uint32(movie))
 			w.u64(movieDur)
 			w.u32(0x10000) // rate
 			w.u16(0x100)   // volume
@@ -205,21 +223,21 @@ func buildMoov(tracks []*Track, runs []run, offsets []int64, co64 bool, meta Met
 			w.u32(uint32(len(tracks) + 1))
 		})
 		for i, t := range tracks {
-			writeTrak(&w, t, uint32(i+1), i, runs, offsets, co64)
+			writeTrak(&w, t, uint32(i+1), i, movie, runs, offsets, co64)
 		}
 		writeUdta(&w, meta)
 	})
 	return w.Bytes()
 }
 
-func writeTrak(w *boxWriter, t *Track, id uint32, ti int, runs []run, offsets []int64, co64 bool) {
+func writeTrak(w *boxWriter, t *Track, id uint32, ti int, movie int64, runs []run, offsets []int64, co64 bool) {
 	w.box("trak", func() {
 		w.fullBox("tkhd", 1, 0x3, func() { // enabled | in movie
 			w.u64(0)
 			w.u64(0)
 			w.u32(id)
 			w.u32(0)
-			w.u64(presentation(t))
+			w.u64(startDelay(t, movie) + presentation(t, movie))
 			w.zeros(8)
 			w.u16(0) // layer
 			w.u16(0) // alternate group
@@ -235,11 +253,18 @@ func writeTrak(w *boxWriter, t *Track, id uint32, ti int, runs []run, offsets []
 			w.u32(uint32(t.Width) << 16)
 			w.u32(uint32(t.Height) << 16)
 		})
-		if t.MediaTime > 0 {
+		if delay := startDelay(t, movie); t.MediaTime > 0 || delay > 0 {
 			w.box("edts", func() {
 				w.fullBox("elst", 1, 0, func() {
-					w.u32(1)
-					w.u64(presentation(t))
+					if delay > 0 {
+						w.u32(2)
+						w.u64(delay)
+						w.u64(math.MaxUint64) // media time -1: an empty edit
+						w.u32(0x10000)
+					} else {
+						w.u32(1)
+					}
+					w.u64(presentation(t, movie))
 					w.u64(uint64(t.MediaTime))
 					w.u32(0x10000)
 				})

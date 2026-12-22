@@ -67,7 +67,7 @@ func downloadPlaylist(listID, container string) error {
 
 	// Without --items or --best, let the user untick videos in a checklist.
 	if items == "" && !pickBest && out.CanPrompt() {
-		if positions, err = pickEntries(p.Entries); err != nil {
+		if positions, err = pickEntries(p.Entries, func(e youtube.Entry) (string, time.Duration) { return e.Title, e.Duration }); err != nil {
 			return err
 		}
 	}
@@ -77,24 +77,54 @@ func downloadPlaylist(listID, container string) error {
 	}
 	out.Picked("Saving as "+container, "best quality · "+ui.ShortPath(opts.OutputDir))
 
+	queue := make([]queued, len(positions))
+	for i, pos := range positions {
+		e := p.Entries[pos-1]
+		queue[i] = queued{title: e.Title, id: e.ID, container: container,
+			fetch: func(o downloader.Options, r downloader.Reporter) (string, error) {
+				return downloader.FetchBest(ctx, client, e.ID, o, r)
+			}}
+	}
+	return downloadAll(ctx, queue, opts, start)
+}
+
+// queued is one entry of a playlist or of a page with several videos.
+type queued struct {
+	title, id string
+	container string
+	// prepare, if set, runs first and may set the container and title.
+	prepare func(q *queued) error
+	fetch   func(downloader.Options, downloader.Reporter) (string, error)
+}
+
+// downloadAll downloads the queue one by one into opts.OutputDir. Entries
+// already there are skipped and one that fails does not stop the others.
+func downloadAll(ctx context.Context, queue []queued, opts downloader.Options, start time.Time) error {
 	var saved, skipped int
 	var failed []string
 	dups := make(map[string]int) // videos seen so far per file name
-	for k, pos := range positions {
-		e := p.Entries[pos-1]
-		label := fmt.Sprintf("[%d/%d] %s", k+1, len(positions), truncate(e.Title, maxLabel))
-		name := downloader.Name("", e.Title, e.ID)
+	for k, q := range queue {
+		began := time.Now()
+		var err error
+		if q.prepare != nil {
+			err = q.prepare(&q)
+		}
+		label := fmt.Sprintf("[%d/%d] %s", k+1, len(queue), truncate(q.title, maxLabel))
+		name := downloader.Name("", q.title, q.id)
 		dup := dups[name]
 		dups[name]++
-		if downloader.Exists(opts.OutputDir, name, container, dup) {
+
+		r := &entryReporter{label: label}
+		var path string
+		if err == nil && downloader.Exists(opts.OutputDir, name, q.container, dup) {
 			out.Picked(label, "already downloaded")
 			skipped++
 			continue
 		}
-
-		began := time.Now()
-		r := &entryReporter{label: label}
-		path, err := downloader.FetchBest(ctx, client, e.ID, opts, r)
+		if err == nil {
+			opts.Container = q.container
+			path, err = q.fetch(opts, r)
+		}
 		if ctx.Err() != nil {
 			r.fail(ctx.Err())
 			return ui.ErrAborted
@@ -102,7 +132,7 @@ func downloadPlaylist(listID, container string) error {
 		if err != nil {
 			r.fail(err)
 			out.Warn(err.Error())
-			failed = append(failed, fmt.Sprintf("%s  %s", e.ID, e.Title))
+			failed = append(failed, strings.TrimSpace(fmt.Sprintf("%s  %s", q.id, q.title)))
 			continue
 		}
 		var size int64
@@ -128,15 +158,16 @@ func downloadPlaylist(listID, container string) error {
 
 // pickEntries shows the playlist as a checklist with every video selected
 // and returns the 1-based positions the user kept.
-func pickEntries(entries []youtube.Entry) ([]int, error) {
+func pickEntries[E any](entries []E, describe func(E) (string, time.Duration)) ([]int, error) {
 	w := len(strconv.Itoa(len(entries)))
 	rows := make([]string, len(entries))
 	for i, e := range entries {
+		title, d := describe(e)
 		length := "-"
-		if e.Duration > 0 {
-			length = ui.Clock(e.Duration)
+		if d > 0 {
+			length = ui.Clock(d)
 		}
-		rows[i] = fmt.Sprintf("%*d  %7s  %s", w, i+1, length, e.Title)
+		rows[i] = fmt.Sprintf("%*d  %7s  %s", w, i+1, length, title)
 	}
 	header := fmt.Sprintf("%*s  %7s  %s", w, "#", "LENGTH", "TITLE")
 	picked, err := out.MultiSelect("Videos", header, rows, func(n int) string {

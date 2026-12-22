@@ -124,7 +124,8 @@ const (
 
 var mkvCodecIDs = map[string]string{
 	"h264": "V_MPEG4/ISO/AVC", "av1": "V_AV1", "vp9": "V_VP9",
-	"aac": "A_AAC", "opus": "A_OPUS",
+	"hevc": "V_MPEGH/ISO/HEVC",
+	"aac":  "A_AAC", "opus": "A_OPUS", "ac3": "A_AC3", "eac3": "A_EAC3",
 }
 
 // block is one frame placed in the output.
@@ -156,7 +157,7 @@ func WriteMatroska(out *os.File, tracks []*Track, meta Meta, webm bool) error {
 
 	var durationMS float64
 	for _, t := range tracks {
-		durationMS = math.Max(durationMS, float64(scale(t.presentationEnd(), 1000, int64(t.Timescale))))
+		durationMS = math.Max(durationMS, float64(scale(t.Start+t.presentationEnd(), 1000, int64(t.Timescale))))
 	}
 
 	var head ebmlWriter
@@ -385,7 +386,7 @@ func planClusters(tracks []*Track) []cluster {
 		for i, s := range t.Samples {
 			items = append(items, item{
 				block: block{track: ti, idx: i, pts: int64(math.Round(float64(t.ptsNS(i)) / 1e6))},
-				dts:   t.Seconds(s.DTS - t.MediaTime),
+				dts:   t.Seconds(s.DTS - t.MediaTime + t.Start),
 				key:   t.Kind == Video && s.Key,
 			})
 		}

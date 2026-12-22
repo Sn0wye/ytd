@@ -31,6 +31,12 @@ func isKnown(c string) bool {
 	return slices.Contains(VideoContainers, c) || slices.Contains(AudioContainers, c)
 }
 
+// HasFormat reports whether the user chose an output format, with --format
+// or the extension of --filename.
+func HasFormat(format, fileName string) bool {
+	return format != "" || isKnown(strings.ToLower(strings.TrimPrefix(filepath.Ext(fileName), ".")))
+}
+
 // Options says what file to produce.
 type Options struct {
 	Container string // a resolved format, see ResolveContainer
