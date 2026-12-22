@@ -1,12 +1,13 @@
-// Package media remuxes YouTube's separate audio and video streams into a
-// single file without re-encoding and without ffmpeg. It reads fragmented
-// MP4 (DASH) and WebM inputs and writes progressive MP4/M4A, Matroska/WebM
-// and Ogg Opus.
+// Package media remuxes audio and video streams into a single file without
+// re-encoding and without ffmpeg. It reads MP4 (fragmented or progressive),
+// WebM and MPEG-TS/ADTS (HLS segments) inputs and writes progressive
+// MP4/M4A, Matroska/WebM and Ogg Opus.
 package media
 
 import (
 	"fmt"
 	"io"
+	"math"
 	"slices"
 )
 
@@ -32,7 +33,7 @@ type Sample struct {
 // Track is a demuxed elementary stream.
 type Track struct {
 	Kind      Kind
-	Codec     string // h264, av1, vp9, aac, opus
+	Codec     string // h264, hevc, av1, vp9, aac, ac3, eac3, opus
 	Timescale uint32 // ticks per second
 	Samples   []Sample
 	Src       io.ReaderAt
@@ -40,6 +41,9 @@ type Track struct {
 	// MediaTime is the edit-list start (in timescale units): the PTS that
 	// should be presented at time zero. Non-zero for H.264 with B-frames.
 	MediaTime int64
+	// Start is how long after the file starts the track does, in timescale
+	// units. Set by Align.
+	Start int64
 
 	// stsd is the raw MP4 sample description box (MP4 sources only).
 	stsd []byte
@@ -84,7 +88,7 @@ func (t *Track) Seconds(v int64) float64 { return float64(v) / float64(t.Timesca
 // to the presentation start.
 func (t *Track) ptsNS(i int) int64 {
 	s := t.Samples[i]
-	return scale(s.DTS+int64(s.CTO)-t.MediaTime, 1e9, int64(t.Timescale))
+	return scale(s.DTS+int64(s.CTO)-t.MediaTime+t.Start, 1e9, int64(t.Timescale))
 }
 
 func scale(v, num, den int64) int64 {
@@ -101,17 +105,84 @@ func Supports(container, codec, ext string) bool {
 	switch container {
 	case "mp4":
 		// MP4 output copies the sample descriptions of MP4 sources.
-		return ext != "webm" && slices.Contains([]string{"h264", "av1", "aac"}, codec)
+		return ext != "webm" && slices.Contains([]string{"h264", "hevc", "av1", "aac", "ac3", "eac3"}, codec)
 	case "m4a":
 		return ext == "m4a" && codec == "aac"
 	case "webm":
 		return slices.Contains([]string{"vp9", "av1", "opus"}, codec)
 	case "mkv":
-		return slices.Contains([]string{"h264", "vp9", "av1", "aac", "opus"}, codec)
+		return slices.Contains([]string{"h264", "hevc", "vp9", "av1", "aac", "ac3", "eac3", "opus"}, codec)
 	case "opus":
 		return codec == "opus"
 	}
 	return false
+}
+
+// Fits reports whether container can hold the track without re-encoding.
+func (t *Track) Fits(container string) bool {
+	ext := "m4a"
+	if t.stsd == nil {
+		ext = "webm"
+	}
+	return Supports(container, t.Codec, ext)
+}
+
+// maxStartGap is how far apart the starts of tracks that belong together can
+// be. Beyond it their clocks are unrelated.
+const maxStartGap = 10 // seconds
+
+// Align shifts the timelines of tracks that do not start at zero (HLS
+// segments carry the broadcast clock, for instance) so that the earliest one
+// does, and keeps the others' delay relative to it. YouTube's streams all
+// start at zero and do not need it.
+func Align(tracks []*Track) {
+	starts := make([]float64, len(tracks))
+	first, last := math.Inf(1), math.Inf(-1)
+	for i, t := range tracks {
+		// Frames before MediaTime are decoded but not shown, so they do not
+		// count as the start.
+		starts[i] = max(t.Seconds(t.firstPTS()-t.MediaTime), 0)
+		first, last = min(first, starts[i]), max(last, starts[i])
+	}
+	for i, t := range tracks {
+		base := first
+		if last-first > maxStartGap {
+			base = starts[i]
+		}
+		d0, pts0 := t.Samples[0].DTS, t.firstPTS()
+		zero := t.MediaTime + int64(math.Round(base*float64(t.Timescale))) - d0 // the PTS shown at time zero
+		pts0 -= d0
+		for j := range t.Samples {
+			t.Samples[j].DTS -= d0
+		}
+		t.MediaTime, t.Start = zero, 0
+		if zero < pts0 {
+			t.MediaTime, t.Start = pts0, pts0-zero
+		}
+	}
+}
+
+// firstPTS returns the earliest presentation time. Reordering is limited to
+// a few frames, so only the first ones are looked at.
+func (t *Track) firstPTS() int64 {
+	first := int64(math.MaxInt64)
+	for _, s := range t.Samples[:min(len(t.Samples), 64)] {
+		first = min(first, s.DTS+int64(s.CTO))
+	}
+	return first
+}
+
+// OpenAll demuxes every audio and video track of a downloaded MP4 or WebM.
+func OpenAll(r io.ReaderAt, size int64, ext string) ([]*Track, error) {
+	switch ext {
+	case "mp4", "m4a", "m4v", "mov":
+		return openMP4Tracks(r, size)
+	}
+	t, err := Open(r, size, ext)
+	if err != nil {
+		return nil, err
+	}
+	return []*Track{t}, nil
 }
 
 // Open demuxes a downloaded stream. ext is the source extension (mp4, m4a or webm).
