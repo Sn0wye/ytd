@@ -70,7 +70,15 @@ func hlsFormats(text string, base *url.URL, referer string) ([]Format, error) {
 		return nil, errors.New("not an HLS playlist")
 	}
 	if strings.Contains(text, "#EXTINF") {
-		return []Format{{HLS: base.String(), Ext: "ts", HasVideo: true, HasAudio: true, Referer: referer}}, nil
+		video := true
+		for _, l := range lines(text) {
+			if !strings.HasPrefix(l, "#") { // radio and the like have .aac or .mp3 segments
+				isVideo, known := mediaExts[urlExt(l)]
+				video = isVideo || !known
+				break
+			}
+		}
+		return []Format{{HLS: base.String(), Ext: "ts", HasVideo: video, HasAudio: true, Referer: referer}}, nil
 	}
 
 	var out []Format

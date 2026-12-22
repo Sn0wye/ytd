@@ -40,10 +40,11 @@ type Entry struct {
 	YouTube  string // video ID, if it is a YouTube video
 
 	sources    []source
-	anyOne     bool   // the sources are equivalent: use the first that works
-	decoration bool   // a background loop rather than content
-	referer    string // the page it was found on
-	pageTitle  string // title of the embedded page it was found on
+	candidates []candidate // formats to check, from a site's own API
+	anyOne     bool        // the sources are equivalent: use the first that works
+	decoration bool        // a background loop rather than content
+	referer    string      // the page it was found on
+	pageTitle  string      // title of the embedded page it was found on
 	media      *Media
 }
 
@@ -90,13 +91,21 @@ func (c *Client) visit(ctx context.Context, rawURL, referer string, depth int) (
 	if id := youtubeID(rawURL); id != "" {
 		return &Page{Entries: []*Entry{{YouTube: id}}}, nil
 	}
+	if page, ok, err := c.site(ctx, rawURL, depth); ok {
+		return page, err
+	}
 	r, err := c.open(ctx, rawURL, referer)
 	if err != nil {
 		return nil, err
 	}
 	defer r.Close()
-	if id := youtubeID(r.url.String()); id != "" { // a short link
-		return &Page{Entries: []*Entry{{YouTube: id}}}, nil
+	if final := r.url.String(); final != rawURL { // a short link
+		if id := youtubeID(final); id != "" {
+			return &Page{Entries: []*Entry{{YouTube: id}}}, nil
+		}
+		if page, ok, err := c.site(ctx, final, depth); ok {
+			return page, err
+		}
 	}
 
 	kind := r.kind()
@@ -291,6 +300,9 @@ func (c *Client) Media(ctx context.Context, e *Entry) (*Media, error) {
 func (c *Client) resolve(ctx context.Context, e *Entry) (*Media, error) {
 	if e.YouTube != "" {
 		return &Media{}, nil
+	}
+	if len(e.candidates) > 0 {
+		return c.pick(ctx, e.candidates, e.referer)
 	}
 	if len(e.sources) > 0 && e.sources[0].page { // from a feed, not checked before
 		page, err := c.visit(ctx, e.sources[0].url, e.referer, 1)
