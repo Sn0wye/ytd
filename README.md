@@ -1,9 +1,11 @@
 # ytd
 
-Download videos and audio from the terminal: YouTube, playlists, and most web
-pages that have a player on them. You choose the video quality and the audio
-quality from a list, and ytd hands you back one file in the format you asked
-for.
+The last downloader you will ever need.
+
+Download videos and audio from the terminal: YouTube and its playlists, X,
+TikTok, Instagram, and most web pages that have a player on them. You choose the
+video quality and the audio quality from a list, and ytd hands you back one file
+in the format you asked for.
 
 - **No login, no API key, no cookies.**
 - **No other programs needed.** Extraction, parallel download and muxing are
@@ -49,6 +51,9 @@ ytd <url> --format opus                              # Opus audio
 ytd <url> --format mp3                               # needs ffmpeg
 ytd <url> --h264                                     # VP9/AV1 -> H.264, needs ffmpeg
 ytd 'https://www.youtube.com/playlist?list=PL...' --format mp3   # a whole playlist
+ytd https://x.com/user/status/123                    # a post on X
+ytd https://www.tiktok.com/@user/video/123           # a TikTok
+ytd https://www.instagram.com/reel/ABC/              # a reel or a post
 ytd https://example.com/page-with-a-video            # any other site
 ytd https://example.com/video/master.m3u8            # HLS or DASH manifest
 ytd https://example.com/podcast.rss --items 1-5      # episodes of a feed
@@ -122,6 +127,21 @@ ytd 'https://www.youtube.com/watch?v=ID&list=PL...' --playlist --items 1-10
   `--playlist`. Mixes (`list=RD…`) are generated per viewer and cannot be
   downloaded as a playlist.
 
+### X, TikTok and Instagram
+
+Paste the address of a post, as the share button gives it. No account is needed.
+
+| Site | What works |
+|---|---|
+| X (Twitter) | videos and GIFs in posts, quoted posts, polls and ads; recordings of broadcasts; recordings of Spaces, as audio |
+| TikTok | videos, without the watermark, and the music of photo posts |
+| Instagram | reels, videos and the videos of a carousel |
+
+A post with several videos works like a playlist, with a checklist and a folder.
+`/video/2` at the end of an X address picks one of them. The text of the post
+becomes the title and the file name. Profiles, stories and private posts do
+[not work](#limitations).
+
 ### Other sites
 
 Give ytd any address that is not YouTube and it looks for media there, the way
@@ -163,6 +183,16 @@ For YouTube:
    tags), Matroska/WebM (with Cues for seeking) and Ogg Opus. AV1 temporal
    delimiters are dropped like ffmpeg does. The packets and timestamps match
    what `yt-dlp` + ffmpeg produce for the same streams.
+
+For X, TikTok and Instagram, `pkg/generic` has a small extractor each, and the
+rest is the same as for other sites:
+
+- **X** (`x.go`) asks the API of X's web app as a visitor who is not logged in.
+- **TikTok** (`tiktok.go`) reads the page of the post. TikTok sometimes answers
+  with a "Please wait..." page first, which makes the browser find a number by
+  trying hashes. ytd works that number out as the browser would, and so does yt-dlp.
+- **Instagram** (`instagram.go`) reads the data in the page of the post, and uses
+  its DASH manifest, which has better quality than the single file.
 
 For other sites:
 
@@ -265,11 +295,23 @@ YouTube:
   compare `pkg/youtube/client.go` with `INNERTUBE_CLIENTS` in yt-dlp's
   `yt_dlp/extractor/youtube/_base.py`.
 
+X, TikTok and Instagram:
+
+- Only what the site shows to people who are not logged in. That leaves out
+  private accounts, posts with an age limit, stories, and some Instagram posts.
+- Single posts only, not profiles, hashtags or searches.
+- TikTok hides some posts by country. ytd says so when that is the reason.
+- After many downloads in a short time a site may ask for a login or answer
+  HTTP 429. Waiting a while helps.
+- These sites change without notice. If one stops working, compare its file in
+  `pkg/generic` with the one of the same name in yt-dlp's `yt_dlp/extractor`
+  (`twitter.py` for X).
+
 Other sites:
 
-- No login or cookies, and no code for specific sites. yt-dlp has over 1,700
-  site extractors; ytd only has the generic one. Sites that serve video through
-  their own API (X, TikTok, Instagram, Twitch) do not work.
+- No login or cookies. yt-dlp has over 1,700 site extractors, while ytd has code
+  for YouTube, X, TikTok and Instagram, and the generic one for the rest. Other
+  sites that serve video through their own API, like Twitch, do not work.
 - No live streams, no DRM and no subtitles.
 - DASH manifests with several periods (usually ad breaks) are refused.
 - ytd does not copy a browser's TLS handshake, so sites that check it

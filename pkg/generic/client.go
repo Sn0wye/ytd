@@ -85,6 +85,8 @@ func (e *StatusError) Error() string {
 		return fmt.Sprintf("%s refused the request (HTTP %d); it may need a login or be blocked in your region", host, e.Code)
 	case http.StatusNotFound, http.StatusGone:
 		return fmt.Sprintf("nothing found at this address (HTTP %d from %s)", e.Code, host)
+	case http.StatusTooManyRequests:
+		return fmt.Sprintf("%s is limiting requests (HTTP 429); try again in a while", host)
 	}
 	return fmt.Sprintf("%s answered HTTP %d", host, e.Code)
 }

@@ -44,7 +44,7 @@ homebrew_casks:
       name: homebrew-tap
       token: "{{ .Env.HOMEBREW_TAP_TOKEN }}"
     homepage: https://github.com/Sn0wye/ytd
-    description: Download YouTube videos from the terminal
+    description: Download videos from YouTube, X, TikTok, Instagram and most other sites
     license: MIT
     hooks:
       post:

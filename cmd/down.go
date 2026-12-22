@@ -39,17 +39,19 @@ var (
 // subcommand.
 var rootCmd = &cobra.Command{
 	Use:   "ytd <url>",
-	Short: "YTD - A video/audio downloader for YouTube and the rest of the web",
-	Long: `YTD downloads videos and audio from YouTube and from most pages that have a
-player, letting you pick the quality. ytd downloads the streams in parallel
-and merges them into a single file in the chosen format (mp4 by default).
-Streams are copied as-is, never re-encoded, and no external program is needed.
+	Short: "YTD - A video/audio downloader for YouTube, X, TikTok, Instagram and the rest of the web",
+	Long: `YTD downloads videos and audio from YouTube, X, TikTok, Instagram and most
+pages that have a player, letting you pick the quality. ytd downloads the
+streams in parallel and merges them into a single file in the chosen format
+(mp4 by default). Streams are copied as-is, never re-encoded, and no external
+program is needed.
 
 Only mp3 output, --h264 and a few uncommon streams of other sites need ffmpeg.
 
-Besides YouTube, the URL can be a web page, a media file, an HLS (.m3u8) or
-DASH (.mpd) manifest, or a podcast feed. Media files are saved as they are
-unless --format says otherwise.
+Besides YouTube, the URL can be a post on X (also a broadcast or a Space),
+TikTok or Instagram, a web page, a media file, an HLS (.m3u8) or DASH (.mpd)
+manifest, or a podcast feed. Media files are saved as they are unless
+--format says otherwise.
 
 A playlist URL (or --playlist with a watch URL that has list=) downloads
 every video of the playlist with the best quality for the chosen format,
@@ -62,6 +64,9 @@ the ones to leave out.`,
   ytd <url> --format webm
   ytd <url> --audio-only            # m4a
   ytd <url> --format opus
+  ytd https://x.com/user/status/123
+  ytd https://www.tiktok.com/@user/video/123
+  ytd https://www.instagram.com/reel/ABC/
   ytd https://example.com/some-page-with-a-video
   ytd https://example.com/podcast.rss --items 1-5
   ytd "https://www.youtube.com/playlist?list=PL..." --format mp3
